@@ -1,0 +1,326 @@
+
+menu "IAP Config"
+
+    config IAP_CONSOLE
+        bool "Console command (iap)"
+        default n
+        help
+            The "iap" command: status, check, install, apply, abort, confirm, rollback, and the
+            update server with its access token; "iap help" lists them. Whoever reaches the console
+            can use all of them. iap_init() registers it, before or after esp_console_init().
+
+    config IAP_AUTO_REBOOT
+        bool "Reboot after an update is installed"
+        default y
+        help
+            After any source installs an update, reboot into it CONFIG_IAP_REBOOT_DELAY_MS later.
+            The delay lets the source finish, for example send the HTTP response, and the app
+            handle IAP_EVENT_END. To tidy up before the reboot (save state, stop peripherals),
+            register esp_register_shutdown_handler(): esp_restart() runs it first.
+
+            Off: the update runs after the next reboot, whenever the app chooses (IAP_EVENT_END,
+            iap_get_status().pending).
+
+    config IAP_REBOOT_DELAY_MS
+        int "Delay before a reboot into an update (ms)"
+        range 100 60000
+        default 2000
+        help
+            From the moment the reboot is decided (an update installed with IAP_AUTO_REBOOT, or the
+            web plug-in's Apply now, or "iap apply") to the reboot, so the answer reaches the client.
+
+    config IAP_IDLE_TIMEOUT_S
+        int "Idle timeout (seconds)"
+        range 3 3600
+        default 30
+        help
+            A session that receives no iap_write() for this long is aborted (IAP_EVENT_END with
+            IAP_TIMEOUT), so a transport that vanished midway does not keep the session, and
+            every other source, blocked. There is no "never": a source that pauses for long sets
+            this above its longest pause.
+
+    config IAP_TASK_STACK
+        int "Task stack size (bytes)"
+        range 6144 16384 if IAP_HTTP || SECURE_SIGNED_ON_UPDATE
+        range 3072 16384
+        default 8192 if IAP_HTTP
+        default 6144 if SECURE_SIGNED_ON_UPDATE
+        default 4096
+        help
+            The library task runs the idle timeout, the reboot and web uploads (IAP_WEB), and
+            calls the app's event callback for them, so the stack includes room for that callback.
+            It also checks every whole image for the other calls (iap_end(), iap_rollback(), the
+            confirmation deadline), so the tasks that call the library need no room for that.
+
+            Measured on ESP32-S3, with a callback that logs and calls into the app's Wi-Fi code:
+            a web upload leaves 1.3 KB of 4096 bytes unused without signed apps.
+            With signed apps the signature check takes about 3.5 KB more: a web upload used 3.8 KB
+            and a rollback 4.3 KB. The HTTP source does its TLS handshakes here: a check of a real
+            server (GitHub) used 4.4 KB, an install with the signature checks 4.0 KB. These do not
+            happen at the same time, so with either the least is 6144, and 8192 the default with
+            HTTP for longer certificate chains and the callback. An sdkconfig made before keeps its
+            value, so a smaller one is raised to 6144 (the build prints a NOTE).
+
+    config IAP_TASK_PRIO
+        int "Task priority"
+        range 1 24
+        default 5
+        help
+            The task writes to flash and, with IAP_HTTP, does the TLS handshakes. Above the app's
+            time-critical tasks it delays them for the length of each flash write or handshake
+            step; below a busy task, an update or a web upload only takes longer.
+
+    choice IAP_TASK_CORE
+        prompt "Task core affinity"
+        default IAP_TASK_CORE_NONE
+        help
+            Pin the task to a core to keep its flash writes and TLS work off a core that runs
+            time-critical work; no affinity lets the scheduler choose.
+
+        config IAP_TASK_CORE_NONE
+            bool "No affinity"
+        config IAP_TASK_CORE_0
+            bool "Core 0"
+        config IAP_TASK_CORE_1
+            bool "Core 1"
+            depends on !FREERTOS_UNICORE
+    endchoice
+
+    config IAP_ALLOW_DOWNGRADE
+        bool "Allow installing an older version"
+        default n
+        help
+            Accept an image whose version is older than the running one. The running build
+            itself (same ELF SHA-256) and a version that cannot be parsed are refused either way.
+
+            This is a convenience check: protection against installing an old, vulnerable build
+            needs the bootloader's anti-rollback (secure_version). Going back can also meet data
+            the older build cannot read, such as settings a newer build stored in a new format.
+
+    config IAP_ACCEPT_TEST
+        bool "Accept test builds (version prefix t)"
+        default y
+        help
+            A version that starts with t or T (t1.3) marks a test build, for trials that may run
+            on devices in the field. A test build installs when its version is not below the
+            floor: the running release, or, while a test build runs, the last release this
+            device ran. While a test build runs, any release or test build at or above that floor
+            installs, so a trial can always return to the release it started from but cannot be
+            a stepping stone to an older release.
+
+            Turn this off for a product that never runs trials: test builds are then refused.
+
+    if BOOTLOADER_APP_ROLLBACK_ENABLE
+
+        config IAP_CONFIRM_TIMEOUT_MIN
+            int "Deadline to confirm new firmware (minutes)"
+            range 1 60
+            default 10
+            help
+                With the bootloader's app rollback on (the app's choice, in the bootloader
+                menu), firmware that boots for the first time after an update is unconfirmed
+                (IAP_EVENT_UNCONFIRMED): a reboot before it is confirmed goes back to the previous
+                firmware, and no update can start. The library confirms it as soon as the update
+                path is shown to work: a request to the web plug-in, a successful check of the HTTP
+                source, iap_fs_install() finding its file, a new session (iap_begin()), or the
+                app's iap_confirm() (IAP_EVENT_CONFIRMED). This is how long to wait for one of them; the time counts
+                from iap_init().
+
+        choice IAP_CONFIRM_ON_TIMEOUT
+            prompt "When the deadline passes unconfirmed"
+            default IAP_CONFIRM_ON_TIMEOUT_ACCEPT
+
+            config IAP_CONFIRM_ON_TIMEOUT_ACCEPT
+                bool "Confirm the firmware"
+                help
+                    For devices updated by hand (a web upload) that nobody may look at
+                    afterwards: a good update is not undone by an unrelated reboot later.
+
+            config IAP_CONFIRM_ON_TIMEOUT_ROLLBACK
+                bool "Roll back and reboot"
+                help
+                    For fleets updated from a server: firmware that cannot reach the update path
+                    again is undone. Cost: good firmware is undone too when the network happens
+                    to be down after the update. When there is nothing to roll back to (the other
+                    partition holds no valid image), the firmware is confirmed instead, as
+                    staying unconfirmed would keep updates locked out and leave the next boot
+                    nothing to fall back on.
+        endchoice
+
+    endif
+
+    config IAP_PROGRESS_PERCENT
+        int "Progress event step (percent)"
+        range 1 100
+        default 10
+        help
+            IAP_EVENT_PROGRESS is sent each time this share of the image has been written: of the
+            total length when the source gives it, else of the update partition. iap_get_status()
+            reports the progress at any time regardless.
+
+    config IAP_HTTP
+        bool "HTTP source (iap_http_*)"
+        default n
+        help
+            Fetches a newer firmware from a server, in the library task: iap_http_start() checks a
+            URL at once and then at an interval, iap_http_check() once. The URL gives the image
+            itself (a check reads its first few hundred bytes) or a JSON manifest such as
+            {"version": "1.2", "url": "fw-1.2.bin"}, the url absolute or relative to the manifest.
+            Each check ends with IAP_EVENT_CHECKED; one that reached the server confirms unconfirmed
+            firmware.
+
+            HTTPS only, with the server's certificate checked against ESP-IDF's certificate bundle
+            or the CA given with iap_http_set_ca(); there is no way to skip that check.
+
+    if IAP_HTTP
+
+        config IAP_HTTP_ALLOW_PLAIN
+            bool "Allow plain http:// URLs"
+            default n
+            help
+                For tests on a local network: whoever is on the path can answer an http:// URL.
+                Off, iap_http_start() and iap_http_check() refuse one (ESP_ERR_INVALID_ARG).
+                Signed apps still keep out images that are not signed with the product's key.
+
+        config IAP_HTTP_AUTO_INSTALL
+            bool "Install a newer version as soon as a check finds it"
+            default y
+            help
+                For the checks of the HTTP source only: the other sources install what they are
+                given. Off: a check only reports it (IAP_EVENT_CHECKED, iap_http_get_status()), and
+                iap_http_install() installs it.
+
+        config IAP_HTTP_TIMEOUT_MS
+            int "Network timeout (ms)"
+            range 1000 60000
+            default 10000
+            help
+                For connecting and for each read: a server silent for longer ends the check or the
+                download, which the next check tries again.
+
+        config IAP_HTTP_BUF
+            int "Receive buffer (bytes)"
+            range 512 16384
+            default 4096
+            help
+                Allocated for a check or a download. Each piece received goes to iap_write(), so a
+                smaller buffer costs more flash calls.
+
+        config IAP_HTTP_URL_MAX
+            int "Longest URL (bytes)"
+            range 256 8192
+            default 2048
+            help
+                For the URL given, a redirect and the firmware URL a manifest names (once made
+                absolute); a longer one is refused (ESP_ERR_INVALID_SIZE). Signed URLs of storage
+                services are long: a GitHub release download redirects to one of about 940
+                characters. URLs are kept on the heap at their own length, and a check takes five
+                times this much, plus the token, for its duration.
+
+        config IAP_HTTP_MANIFEST_MAX
+            int "Largest manifest (bytes)"
+            range 256 4096
+            default 1024
+            help
+                Allocated for a check that reads a manifest; a longer one is refused. Raise it for
+                long signed firmware URLs or tokens ("auth") written into the manifest.
+
+        config IAP_HTTP_TOKEN_MAX
+            int "Longest access token (bytes)"
+            range 32 2048
+            default 256
+            help
+                For an update server that wants a token (a private repository): it is sent as
+                "Authorization: Bearer <token>", only over https and only to the host of the URL
+                set for the server. A GitHub fine-grained token is about 93 characters.
+
+        config IAP_HTTP_TOKEN_ROTATE
+            bool "Take a new token from the manifest (\"auth\")"
+            default y
+            help
+                A manifest read with the current token may name the next one ("auth": "<token>");
+                it is kept in NVS and used from the following request on, so devices move to a
+                new token before the old one runs out (both valid in between). Only from a
+                manifest the token was sent for (https, the host of the server's URL); an empty
+                or malformed value is ignored. Whoever holds the old token can read the new one:
+                after a leak, set the token on each device instead.
+
+    endif
+
+    config IAP_FS
+        bool "File source (iap_fs_install)"
+        default n
+        help
+            Installs an image file from a mounted file system (SD card, SPIFFS, LittleFS), given by
+            its path such as /sdcard/fw.bin, in the library task: iap_fs_install() returns at once
+            and the result comes with IAP_EVENT_END.
+
+    if IAP_FS
+
+        config IAP_FS_BUF
+            int "Read buffer (bytes)"
+            range 512 16384
+            default 4096
+            help
+                Allocated for an install. Each piece read goes to iap_write().
+
+        config IAP_FS_PATH_MAX
+            int "Longest path (bytes)"
+            range 16 512
+            default 128
+            help
+                The path is copied for the library task; a longer one is refused
+                (ESP_ERR_INVALID_SIZE).
+
+        config IAP_FS_DELETE_INSTALLED
+            bool "Delete the file once it is installed"
+            default y
+            help
+                Only after IAP_INSTALLED: a refused file stays where it is. A file that cannot be
+                deleted (read-only file system) is only logged; the install stands. Turn this off
+                when one card updates several devices.
+
+    endif
+
+    config IAP_WEB
+        bool "Web plugin (iap_web_get_routes)"
+        default n
+        help
+            Route table for the app's HTTP server: the upload endpoint POST /api/iap/upload (body:
+            the raw .bin), the state GET /api/iap and POST /api/iap/apply (reboot into an update
+            that waits for one). The library does not start a server and does not check logins:
+            the app adds the routes with the access it wants (for example behind a web framework's
+            login).
+
+            The upload runs in the library's task, not in the server's: the request is handed over
+            with the server's async request support, so every other page and API keeps answering
+            during an upload. An upload whose sender goes silent ends after CONFIG_IAP_IDLE_TIMEOUT_S.
+
+    if IAP_WEB
+
+        config IAP_WEB_BUF
+            int "Upload receive buffer (bytes)"
+            range 512 16384
+            default 4096
+            help
+                Allocated for the duration of an upload. Each piece received goes to iap_write(), so
+                smaller buffers cost more flash calls.
+
+        config IAP_WEB_FALLBACK
+            bool "Built-in update page (/iap)"
+            default y
+            help
+                Plain page that needs no web shell: choose the file, upload with progress, result,
+                and Apply now when IAP_AUTO_REBOOT is off. About 1.9 KB. Turn off when a shell or
+                the app's own page does the upload.
+
+        config IAP_WEB_API
+            bool "UI for a web shell (/api/iap/ui, upload element)"
+            default n
+            help
+                The UI description GET /api/iap/ui and the upload element /iap/upload.js (about
+                2.5 KB) of the web shell's HTTP/JSON contract.
+
+    endif
+
+endmenu

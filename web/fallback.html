@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Firmware update</title>
+<style>
+body{font-family:sans-serif;max-width:28rem;margin:1rem auto;padding:0 1rem;line-height:1.4}
+input{display:block;width:100%;box-sizing:border-box;padding:.4rem;font-size:1rem;margin-top:.8rem}
+button{margin-top:1rem;padding:.6rem 1.4rem;font-size:1rem}
+</style>
+</head>
+<body>
+<h1>Firmware update</h1>
+<p id="st">Reading the device…</p>
+<input id="f" type="file" accept=".bin,application/octet-stream">
+<button id="up">Upload</button>
+<button id="ap" hidden>Apply now (reboot)</button>
+<p id="msg" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* Same checks as the shell's upload element; the device judges the rest. Device values go in as text only. */
+const $ = id => document.getElementById(id), say = t => { $('msg').textContent = t; };
+/* Logins are the app's: a 401 only says so, wherever the login page is. */
+const LOGIN = 'Log in first, then reload this page.', fail = e => say(e.message === LOGIN ? LOGIN : 'Device not reachable.');
+const get = async () => {
+    const r = await fetch('/api/iap', { cache: 'no-store' });
+    if (r.status === 401) { $('st').textContent = ''; $('ap').hidden = true; throw new Error(LOGIN); }
+    if (!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    $('st').textContent = 'Running ' + s.version + ' from ' + s.running + (s.pending ? '; an update waits for a reboot.' : '.');
+    $('ap').hidden = !(s.pending && !s.reboot && s.state === 'idle');
+    return s;
+};
+const busy = b => { $('up').disabled = $('f').disabled = $('ap').disabled = b; };
+async function back(before, text) {
+    /* Countdown from a guess (about 8 s on the home network, 14 s on the setup AP), then no number. */
+    const t0 = Date.now(), tell = () => { const n = 10 - Math.floor((Date.now() - t0) / 1000); say(text + '… ' + (n > 0 ? 'about ' + n + ' s' : 'almost back')); };
+    tell();
+    const tick = setInterval(tell, 1000);
+    let m = 'The device did not come back: reload the page.';
+    for (let i = 0; i < 45; i++) {
+        await new Promise(ok => setTimeout(ok, 2000));
+        try { const s = await get(); if (s.running !== before && !s.pending) { m = 'Running the update.'; break; } } catch (e) { if (e.message === LOGIN) { m = LOGIN; break; } }
+    }
+    clearInterval(tick);
+    busy(false);
+    say(m);
+}
+$('up').onclick = async () => {
+    const f = $('f').files[0];
+    if (!f) return say('Choose a firmware file first.');
+    busy(true);
+    try {
+        const s = await get();
+        /* ELF SHA-256 of the image: after the image header, the first segment header and 144 bytes of the app description. */
+        const h = new Uint8Array(await f.slice(0, 180).arrayBuffer());
+        const sha = [...h.slice(176)].map(b => b.toString(16).padStart(2, '0')).join('');
+        let e = s.state !== 'idle' ? 'Another update is running: try again when it ends.'
+              : f.size > s.max ? 'File too large: at most ' + Math.floor(s.max / 1024) + ' KB.'
+              : h[0] !== 0xE9 ? 'Not a firmware image: choose the .bin file of the build.'
+              : sha === s.sha ? 'This is the firmware the device runs: choose another build.' : '';
+        if (e) { busy(false); return say(e); }
+        const x = new XMLHttpRequest();
+        x.open('POST', '/api/iap/upload');
+        x.upload.onprogress = p => say(p.loaded < p.total ? 'Uploading… ' + Math.floor(p.loaded * 100 / p.total) + ' %' : 'Checking and installing…');
+        x.onerror = async () => {
+            const n = await get().catch(() => null);
+            busy(false);
+            say(n && n.state !== 'idle' ? 'Another update is running: try again when it ends.' : 'Upload failed: the connection was lost.');
+        };
+        x.onload = async () => {
+            let j = {};
+            try { j = JSON.parse(x.responseText); } catch (e) {}
+            if (!j.ok) { busy(false); get().catch(() => {}); return say('Refused: ' + (j.error || x.status)); }
+            if (j.reboot) return back(s.running, 'Installed. Rebooting into it');
+            busy(false);
+            say('Installed. It runs after a reboot.');
+            get().catch(() => {});
+        };
+        x.send(f);
+    } catch (e) { busy(false); fail(e); }
+};
+$('ap').onclick = async () => {
+    busy(true);
+    try {
+        const s = await get();
+        const r = await fetch('/api/iap/apply', { method: 'POST' });
+        if (!r.ok) throw new Error();
+        $('ap').textContent = 'Rebooting…';
+        back(s.running, 'Rebooting into the update');
+    } catch (e) { busy(false); say('Not applied: reload the page.'); }
+};
+get().catch(fail);
+</script>
+</body>
+</html>
