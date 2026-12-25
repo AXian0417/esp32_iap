@@ -2,12 +2,12 @@
 'use strict';
 
 /*
- * <iap-upload api="/api/iap">: the firmware upload for the web shell (HTTP/JSON contract, `custom`
- * section). Light DOM with the shell's classes, so it takes the skin's tokens and nothing else.
+ * <iap-upload api="/api/iap">: the firmware upload, for any page the device serves. Light DOM: it
+ * takes the page's style sheet, and works without one.
  * Labels are English for the browser to translate; device values are inserted as text only.
  *
- * After a result it dispatches a bubbling 'refresh' event, so the shell reads the module's values
- * again (its status card) instead of at the next poll.
+ * After a result it dispatches a bubbling 'refresh' event: the values of <api> have changed.
+ * Logins are the application's: a 401 is shown, and told to the page by a bubbling 'unauthorized' event.
  *
  * Checks before sending: an update starts only when none runs (the device refuses one during
  * another and closes the connection, so the browser would only see it reset), the file must fit
@@ -26,11 +26,10 @@ const IMAGE_MAGIC = 0xE9;
    segment header (8) and 144 bytes of the description. The device reports its first 4 bytes. */
 const SHA_AT = 176;
 
-class LoginNeeded extends Error {}
-
-function toLogin() {
-    location.href = '/login?next=' + encodeURIComponent(location.pathname + location.hash);
-    throw new LoginNeeded();
+class LoginNeeded extends Error {
+    constructor() {
+        super('Login required. Log in, then reload this page.');
+    }
 }
 
 async function request(method, url) {
@@ -39,7 +38,7 @@ async function request(method, url) {
     try {
         const r = await fetch(url, { method, cache: 'no-store', signal: ctl.signal });
         if (r.status === 401) {
-            toLogin();
+            throw new LoginNeeded();
         }
         const j = await r.json().catch(() => null);
         if (!r.ok) {
@@ -75,7 +74,7 @@ class IapUpload extends HTMLElement {
         this.append(field, this.send, this.msg, this.applyBtn);
         this.send.addEventListener('click', () => this.upload().catch(e => this.fail(e)));
         this.applyBtn.addEventListener('click', () => this.apply().catch(e => this.fail(e)));
-        this.status().then(st => this.offerApply(st)).catch(() => {});
+        this.probe().then(st => this.offerApply(st)).catch(e => this.fail(e));
     }
 
     get api() {
@@ -87,10 +86,11 @@ class IapUpload extends HTMLElement {
     }
 
     fail(e) {
-        if (!(e instanceof LoginNeeded)) {
-            this.say(e.name === 'AbortError' ? 'Device not reachable.' : e.message);
-        }
+        this.say(e.name === 'AbortError' ? 'Device not reachable.' : e.message);
         this.busy(false);
+        if (e instanceof LoginNeeded) {
+            this.dispatchEvent(new Event('unauthorized', { bubbles: true }));
+        }
     }
 
     busy(on) {
@@ -101,6 +101,16 @@ class IapUpload extends HTMLElement {
 
     status() {
         return request('GET', this.api);
+    }
+
+    /* The same, null when there is no usable answer: only a missing login is an error. */
+    probe() {
+        return this.status().catch(e => {
+            if (e instanceof LoginNeeded) {
+                throw e;
+            }
+            return null;
+        });
     }
 
     changed() {
@@ -146,11 +156,11 @@ class IapUpload extends HTMLElement {
         this.say('Uploading… 0 %');
         const r = await this.post(f);
         if (r.status === 401) {
-            toLogin();
+            throw new LoginNeeded();
         }
         if (r.status === 0) {
             /* Connection lost, or refused while sending: ask the device which. */
-            const now = await this.status().catch(() => null);
+            const now = await this.probe();
             this.busy(false);
             this.say(now && now.state !== 'idle' ? 'Another update is running: try again when it ends.'
                                                  : 'Upload failed: the connection was lost.');
@@ -221,12 +231,7 @@ class IapUpload extends HTMLElement {
         try {
             while (Date.now() - start < BACK_LIMIT_MS) {
                 await sleep(BACK_POLL_MS);
-                const st = await this.status().catch(e => {
-                    if (e instanceof LoginNeeded) {
-                        throw e;
-                    }
-                    return null;
-                });
+                const st = await this.probe();
                 if (st && st.running !== before && !st.pending) {
                     this.busy(false);
                     this.applyBtn.hidden = true;

@@ -315,11 +315,12 @@ menu "IAP Config"
                 the app's own page does the upload.
 
         config IAP_WEB_API
-            bool "UI for a web shell (/api/iap/ui, upload element)"
+            bool "Upload element and UI description (/iap/upload.js, /api/iap/ui)"
             default n
             help
-                The UI description GET /api/iap/ui and the upload element /iap/upload.js (about
-                2.5 KB) of the web shell's HTTP/JSON contract.
+                For the app's own page: the element <iap-upload>, defined by /iap/upload.js. For a web
+                shell that builds pages from descriptions (HTTP/JSON contract): GET /api/iap/ui.
+                About 2.5 KB.
 
     endif
 

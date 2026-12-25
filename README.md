@@ -349,7 +349,7 @@ menuconfig → IAP Config. Each option's help in menuconfig gives the details an
 | `CONFIG_IAP_WEB` | n | | the web plug-in; the options below are shown with it |
 | `CONFIG_IAP_WEB_BUF` | 4096 | 512–16384 | upload receive buffer, allocated for an upload |
 | `CONFIG_IAP_WEB_FALLBACK` | y | | the built-in update page `/iap` (about 1.9 KB) |
-| `CONFIG_IAP_WEB_API` | n | | the UI description `/api/iap/ui` and upload element `/iap/upload.js` for a web shell (about 2.5 KB) |
+| `CONFIG_IAP_WEB_API` | n | | the upload element `/iap/upload.js` for a page of the app's own, and the UI description `/api/iap/ui` for a web shell (about 2.5 KB) |
 
 ## API Reference
 
@@ -840,7 +840,7 @@ before sending it. When the server answers that a login is needed, it says so an
 | `POST /api/iap` | `CONFIG_IAP_HTTP` | save the update server: `http_url`, `http_interval` (minutes), `http_token` |
 | `POST /api/iap/check`, `POST /api/iap/install`, `POST /api/iap/token_clear` | `CONFIG_IAP_HTTP` | the update server's actions |
 | `GET /iap` | `CONFIG_IAP_WEB_FALLBACK` | a plain update page that needs no web shell |
-| `GET /api/iap/ui`, `/iap/upload.js` | `CONFIG_IAP_WEB_API` | the UI description and upload element for a web shell |
+| `GET /api/iap/ui`, `/iap/upload.js` | `CONFIG_IAP_WEB_API` | the UI description for a web shell; the upload element for any page |
 
 - `iap_web_get_routes()` returns up to 10 routes; raise the server's `max_uri_handlers` (8 by default) to make room for
   them and the app's own.
@@ -854,6 +854,9 @@ before sending it. When the server answers that a login is needed, it says so an
   `http_interval` (minutes), `http_checked`, `http_status`, `http_result`, `http_version`, `http_next`,
   `http_token_state` and `http_token_next`.
 - The token is never sent back: `GET /api/iap` says only whether one is set.
+- `/iap/upload.js` defines `<iap-upload api="/api/iap">` for a page of the app's own. It takes that page's style sheet and
+  works without one. It dispatches two bubbling events: `refresh` after a result (the values of `GET /api/iap` have
+  changed) and `unauthorized` when a request is answered with 401, so that the page can lead to its login.
 - The body of `POST /api/iap` must arrive within 10 s, or the connection is closed: it is read in the server's task,
   so a client sending a byte just within each receive timeout would otherwise hold every other page.
 - Any request to these routes confirms unconfirmed firmware.

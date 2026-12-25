@@ -20,7 +20,7 @@ button{margin-top:1rem;padding:.6rem 1.4rem;font-size:1rem}
 <p id="msg" role="status" aria-live="polite"></p>
 <script>
 'use strict';
-/* Same checks as the shell's upload element; the device judges the rest. Device values go in as text only. */
+/* Same checks as the upload element (upload.js); the device judges the rest. Device values go in as text only. */
 const $ = id => document.getElementById(id), say = t => { $('msg').textContent = t; };
 /* Logins are the app's: a 401 only says so, wherever the login page is. */
 const LOGIN = 'Log in first, then reload this page.', fail = e => say(e.message === LOGIN ? LOGIN : 'Device not reachable.');
